@@ -1,0 +1,4 @@
+interface:
+  display_name: "rex-squad"
+  short_description: "Coordinate multi-agent workers and event waits in Rex"
+  default_prompt: "Use $rex-squad to discover, dispatch, watch, and clean up sibling agents in Rex."

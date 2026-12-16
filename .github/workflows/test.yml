@@ -1,0 +1,28 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install test prerequisite
+        run: sudo apt-get update && sudo apt-get install -y jq
+      - name: Shell syntax
+        run: bash -n bin/rex-squad && bash -n install.sh
+      - name: Unit tests
+        run: python3 -B -m unittest discover -s tests -v
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install test prerequisite
+        run: command -v jq >/dev/null || brew install jq
+      - name: Shell syntax (system bash 3.2)
+        run: /bin/bash --version | head -1 && /bin/bash -n bin/rex-squad && /bin/bash -n install.sh
+      - name: Unit tests (system bash 3.2)
+        run: PATH="/bin:/usr/bin:/usr/local/bin:/opt/homebrew/bin:$PATH" REX_SQUAD_TEST_BASH=/bin/bash python3 -B -m unittest discover -s tests -v
