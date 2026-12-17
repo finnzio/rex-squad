@@ -85,7 +85,7 @@ parallelism across disjoint file sets is justified.
 
 ```bash
 rex-squad spawn --name be-auth --cwd "$PWD" --json -- \
-  codex --yolo "<task contract; report with rex-squad send $REX_BLOCK>"
+  codex --no-daemon --yolo "<task contract; report with rex-squad send $REX_BLOCK>"
 ```
 
 - **Hidden detached worker (`--bg`):** runs without adding a tab; bring it into
@@ -107,9 +107,38 @@ rex-squad surface <worker_block_id>
   since Rex stores terminal env options in server state.
 - **Unattended worker flags:**
   - Claude Code: `claude --dangerously-skip-permissions`
-  - Codex: `codex --yolo` (no `--no-daemon` needed in Rex)
+  - Codex: `codex --no-daemon --yolo`. **`--no-daemon` is required in Rex
+    too.** Without it the new Codex client attaches to the shared
+    `codex app-server` daemon, and its shell commands run with the
+    environment of whichever pane first started that daemon: a stale
+    `REX_BLOCK` from another session and no `REX_SQUAD_PARENT`. Every
+    `rex` / `rex-squad` call then resolves in the wrong session, so the
+    worker's report fails with `block not found or Rex server unreachable`
+    even though the Orchestrator block is alive.
   - Antigravity: `agy --dangerously-skip-permissions`
   - Grok: `grok --always-approve`
+
+### Contract checklist for every spawned or reused worker
+
+- Put long contracts in a scratch file and pass its path in the launch
+  prompt, or send them with `rex-squad send <block_id> < contract.md`
+  (`rex-squad send <block_id>` with neither a message nor stdin fails with
+  `empty message`).
+- Give the worker its own expected `block_id` (from `spawn --json`) and the
+  Orchestrator `block_id`, and make its first step a self-check:
+
+```bash
+rex-squad whoami --json        # block_id must equal the worker's own block
+rex block inspect "<orchestrator_block_id>" --json >/dev/null && echo reachable
+```
+
+  If `whoami` shows a different block or the Orchestrator is not reachable,
+  the worker's environment is polluted (see the Codex daemon note above).
+  The worker should say so on its own screen and continue the task; the
+  Orchestrator recovers the result with `rex-squad read` after the
+  `--on-done` wake (section 4).
+- Ask for a durable artifact (a report file path) in addition to the
+  `rex-squad send` message, so a lost message never loses the result.
 
 ## 4. Wait without model polling
 
@@ -126,12 +155,21 @@ checks.
   `rex-squad read` or the watcher JSONL log).
   - By default `watch` exits after the **first** matching event (`any` mode).
     When watching multiple workers in the background, pass `--follow` to stay
-    armed until every worker exits/closes, or re-arm after handling a wake:
+    armed until every worker exits/closes, or re-arm after handling a wake.
+  - **Always add `--on-done` for interactive agents (Codex, Claude Code, agy,
+    Grok).** They do not exit when the task ends; they return to their prompt
+    (`done`/`idle`). Without `--on-done` the watcher only fires on
+    `blocked`, `error`, exit, or close, so a worker that finished but whose
+    `rex-squad send` failed (or was never run) wakes nobody and the user
+    has to tell you it is done.
 
 ```bash
-# Watch multiple workers continuously until all exit/close:
-rex-squad watch --bg --follow --notify "$REX_BLOCK" --for 30m <worker_1> <worker_2>
+# Interactive agent workers: wake on finish as well as on blocked/error/exit.
+rex-squad watch --bg --follow --on-done --notify "$REX_BLOCK" --for 60m <worker_1> <worker_2>
 ```
+
+  - An `--on-done` wake can also fire when a worker pauses at its prompt
+    mid-task; read its screen before accepting it as finished.
 
   - For agents with native async command wakeup (e.g. `agy` background command):
     run `rex-squad watch --for 20m <worker_1> <worker_2>` (default `any` exits on
@@ -141,6 +179,15 @@ rex-squad watch --bg --follow --notify "$REX_BLOCK" --for 30m <worker_1> <worker
 - **Long builds/tests in Codex:** keep using `codex-bg` (which supports Rex
   progress panes natively). Do not attach `rex-squad watch` to a `codex-bg`
   read-only viewer block.
+
+### Troubleshooting a failed report
+
+If a worker reports `rex-squad: block not found or Rex server unreachable`
+for the Orchestrator, do not conclude the Orchestrator is gone. Have the worker
+run `rex-squad whoami --json`: a `block_id` other than its own means it
+inherited a foreign `REX_BLOCK` (usually a Codex worker started without
+`--no-daemon`). Fall back to `rex-squad read` for this task and start later
+Codex workers with `codex --no-daemon --yolo`.
 
 ## 5. Verify delivery and clean up safely
 

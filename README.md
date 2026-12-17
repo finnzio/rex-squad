@@ -58,15 +58,18 @@ rex-squad ls --idle-only --json
 
 # 3. Spawn a visible tab worker without stealing focus (or --bg for detached)
 worker=$(rex-squad spawn --name rev-pr --cwd "$PWD" --json -- \
-  codex --yolo "Review uncommitted changes; report with rex-squad send $REX_BLOCK" | jq -r .block_id)
+  codex --no-daemon --yolo "Review uncommitted changes; report with rex-squad send $REX_BLOCK" | jq -r .block_id)
 
-# 4. Arm an event-driven safety net (background watcher notifies on blocked/error/exit)
-rex-squad watch --bg --notify "$REX_BLOCK" --for 30m "$worker"
+# 4. Arm an event-driven safety net (background watcher notifies on blocked/error/exit;
+#    --on-done also wakes when an interactive agent finishes and returns to its prompt)
+rex-squad watch --bg --follow --on-done --notify "$REX_BLOCK" --for 30m "$worker"
 
 # 5. Inspect output and clean up only spawned workers
 rex-squad read --lines 120 "$worker"
 rex-squad cleanup --all-spawned
 ```
+
+Codex workers need `--no-daemon`: otherwise they attach to the shared `codex app-server` daemon, whose shells keep the `REX_BLOCK` of the pane that first started it (and no `REX_SQUAD_PARENT`), so `rex-squad send` back to the Orchestrator fails with `block not found`. Have workers run `rex-squad whoami --json` first to confirm they see their own block.
 
 ## Architecture notes
 

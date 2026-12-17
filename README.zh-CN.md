@@ -58,15 +58,18 @@ rex-squad ls --idle-only --json
 
 # 3. 缺口时按需启动新 worker（默认新 Tab 不抢焦点；--bg 可隐藏）
 worker=$(rex-squad spawn --name rev-pr --cwd "$PWD" --json -- \
-  codex --yolo "只读审查未提交改动，完成后执行 rex-squad send $REX_BLOCK 汇报" | jq -r .block_id)
+  codex --no-daemon --yolo "只读审查未提交改动，完成后执行 rex-squad send $REX_BLOCK 汇报" | jq -r .block_id)
 
-# 4. 挂零轮询异常/退出安全网（Codex/Claude 可加 --bg 后台守护后直接结束回合）
-rex-squad watch --bg --notify "$REX_BLOCK" --for 30m "$worker"
+# 4. 挂零轮询安全网：blocked/error/退出时唤醒；--on-done 让交互式 Agent 做完回到提示符时也唤醒
+#    （Codex/Claude 可加 --bg 后台守护后直接结束回合）
+rex-squad watch --bg --follow --on-done --notify "$REX_BLOCK" --for 30m "$worker"
 
 # 5. 核验交付并仅清理本次派出的临时 worker
 rex-squad read --lines 120 "$worker"
 rex-squad cleanup --all-spawned
 ```
+
+Codex worker 必须加 `--no-daemon`：否则它会接入共享的 `codex app-server` 守护进程，命令沿用最先启动该进程的窗格的 `REX_BLOCK`（且没有 `REX_SQUAD_PARENT`），`rex-squad send` 回 Orchestrator 会报 `block not found`。让 worker 先运行 `rex-squad whoami --json`，确认看到的是自己的 block。
 
 ## 验证
 
