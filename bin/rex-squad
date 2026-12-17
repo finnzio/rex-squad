@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# rex-squad: multi-agent squad coordination on top of Rex (via `rex do` Lua + CLI).
+# rex-squad: worktree-aware agent discovery and zero-polling event waits on Rex.
+# Use native `rex` for everything else (whoami, window new / run / split, send, capture, block close).
 #
-#   rex-squad whoami [--json]
-#   rex-squad ls [--all] [--worktree DIR | --all-worktrees] [--idle-only] [--session SID] [--json]
-#   rex-squad spawn [options] -- CMD [ARG]...
-#   rex-squad send [--raw] [--from BLOCK] [--allow-self] BLOCK [MESSAGE]
-#   rex-squad read [--lines N] BLOCK
-#   rex-squad surface [--split DIR] [--anchor BLOCK] [--session SID] BLOCK
-#   rex-squad watch [--notify BLOCK] [--on-done] [--all | --follow] [--for DUR] [--bg] [--session SID] BLOCK...
-#   rex-squad cleanup [--all-spawned] [--parent BLOCK] [BLOCK...]
+#   rex-squad ls [--all] [--worktree DIR | --all-worktrees] [--idle-only] [-s|--session SID] [-S|--server SERVER] [--json]
+#   rex-squad watch [--notify BLOCK] [--on-done] [--all | --follow] [--for DUR] [--bg] [-s|--session SID] [-S|--server SERVER] BLOCK...
 set -euo pipefail
 
 # Filled in by install.sh when installed to custom directories.
@@ -38,7 +33,7 @@ else
   REX_SQUAD_LIB="$REX_SQUAD_ROOT/lib"
 fi
 
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 require_deps() {
   command -v rex >/dev/null || { echo 'rex-squad: rex CLI not found on PATH' >&2; exit 2; }
@@ -72,31 +67,6 @@ ensure_writable_state_dir() {
   }
 }
 
-REX_SQUAD_LOCK_HELD=""
-
-release_state_lock() {
-  if [[ -n $REX_SQUAD_LOCK_HELD ]]; then
-    rmdir "$REX_SQUAD_LOCK_HELD" 2>/dev/null || true
-    REX_SQUAD_LOCK_HELD=""
-  fi
-}
-
-acquire_state_lock() {
-  ensure_writable_state_dir
-  local lock_dir="$REX_SQUAD_STATE/.spawned.lock"
-  local attempt=0
-  while ! mkdir "$lock_dir" 2>/dev/null; do
-    attempt=$((attempt + 1))
-    if [[ $attempt -ge 500 ]]; then
-      echo "rex-squad: timed out waiting for state lock: $lock_dir" >&2
-      return 1
-    fi
-    sleep 0.02
-  done
-  REX_SQUAD_LOCK_HELD=$lock_dir
-  trap release_state_lock EXIT
-}
-
 resolve_worktree() {
   local dir=${1:-$PWD} root
   if root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && [[ -n $root ]]; then
@@ -107,9 +77,11 @@ resolve_worktree() {
 }
 
 validate_block() {
-  local bid=${1:-} inspected
+  local bid=${1:-} server=${2:-} inspected
+  local rex_flags=()
+  [[ -n $server ]] && rex_flags+=(-S "$server")
   [[ -n $bid ]] || { echo 'rex-squad: missing block ID (REX_BLOCK is empty)' >&2; return 2; }
-  inspected=$(rex block inspect "$bid" --json </dev/null 2>/dev/null) || {
+  inspected=$(rex ${rex_flags[@]+"${rex_flags[@]}"} block inspect "$bid" --json </dev/null 2>/dev/null) || {
     echo "rex-squad: block not found or Rex server unreachable: $bid" >&2
     return 1
   }
@@ -120,48 +92,8 @@ validate_block() {
   printf '%s\n' "$inspected"
 }
 
-cmd_whoami() {
-  local json_out=0
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      --json) json_out=1; shift ;;
-      -h|--help) echo 'Usage: rex-squad whoami [--json]'; exit 0 ;;
-      *) echo "rex-squad whoami: unknown option $1" >&2; exit 2 ;;
-    esac
-  done
-  require_deps
-  local bid=${REX_BLOCK:-}
-  [[ -n $bid ]] || { echo 'rex-squad: REX_BLOCK is empty; run inside a Rex terminal' >&2; exit 1; }
-  local inspected who wt sid wid placement label
-  inspected=$(validate_block "$bid")
-  who=$(rex whoami --json </dev/null)
-  sid=$(jq -r '.session_id // empty' <<< "$who")
-  wid=$(jq -r '.block.window_id // empty' <<< "$inspected")
-  placement=$(jq -r '.block.placement // "detached"' <<< "$inspected")
-  label=$(jq -r '.block.label // ""' <<< "$inspected")
-  wt=$(resolve_worktree "$PWD")
-  if [[ $json_out == 1 ]]; then
-    jq -n \
-      --arg block_id "$bid" \
-      --arg session_id "$sid" \
-      --arg window_id "$wid" \
-      --arg placement "$placement" \
-      --arg label "$label" \
-      --arg cwd "$PWD" \
-      --arg worktree "$wt" \
-      '{block_id:$block_id,session_id:$session_id,window_id:$window_id,placement:$placement,label:$label,cwd:$cwd,worktree:$worktree}'
-  else
-    printf 'block_id:   %s\n' "$bid"
-    printf 'session_id: %s\n' "$sid"
-    printf 'window_id:  %s\n' "$wid"
-    printf 'placement:  %s\n' "$placement"
-    printf 'label:      %s\n' "$label"
-    printf 'worktree:   %s\n' "$wt"
-  fi
-}
-
 cmd_ls() {
-  local scan_all=false idle_only=false json_out=0 all_worktrees=0 wt_arg="" sid=""
+  local scan_all=false idle_only=false json_out=0 all_worktrees=0 wt_arg="" sid="" server=""
   while [[ $# -gt 0 ]]; do
     case $1 in
       --all) scan_all=true; shift ;;
@@ -173,9 +105,12 @@ cmd_ls() {
       --session|-s)
         require_opt_val "$1" "$#" "${2:-}"
         sid=$2; shift 2 ;;
+      --server|-S)
+        require_opt_val "$1" "$#" "${2:-}"
+        server=$2; shift 2 ;;
       --json) json_out=1; shift ;;
       -h|--help)
-        echo 'Usage: rex-squad ls [--all] [--worktree DIR | --all-worktrees] [--idle-only] [--session SID] [--json]'
+        echo 'Usage: rex-squad ls [--all] [--worktree DIR | --all-worktrees] [--idle-only] [-s|--session SID] [-S|--server SERVER] [--json]'
         exit 0 ;;
       *) echo "rex-squad ls: unknown option $1" >&2; exit 2 ;;
     esac
@@ -192,7 +127,8 @@ cmd_ls() {
     fi
   fi
 
-  local payload rex_flags=()
+  local payload rex_global=() rex_flags=()
+  [[ -n $server ]] && rex_global+=(-S "$server")
   if [[ $scan_all == true ]]; then
     payload=$(jq -n \
       --arg wt "$wt_filter" \
@@ -218,7 +154,7 @@ cmd_ls() {
   fi
 
   local raw result
-  raw=$(printf '%s' "$payload" | rex do ${rex_flags[@]+"${rex_flags[@]}"} "$REX_SQUAD_LIB/ls.lua" --args - --json)
+  raw=$(printf '%s' "$payload" | rex ${rex_global[@]+"${rex_global[@]}"} do ${rex_flags[@]+"${rex_flags[@]}"} "$REX_SQUAD_LIB/ls.lua" --args - --json)
   result=$(jq '.blocks = (if .empty then [] else (.blocks // []) end) | del(.empty)' <<< "$raw")
 
   if [[ $json_out == 1 ]]; then
@@ -239,245 +175,8 @@ cmd_ls() {
   fi
 }
 
-record_spawned() {
-  local parent=$1 json_line=$2
-  acquire_state_lock
-  local file="$REX_SQUAD_STATE/spawned.jsonl"
-  (umask 077 && jq -c --arg parent "$parent" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    '. + {parent:$parent,created_at:$ts}' <<< "$json_line" >> "$file")
-  release_state_lock
-}
-
-cmd_spawn() {
-  require_deps
-  # Snapshot the caller's exported environment before declaring function locals,
-  # so exported variables sharing names with locals are never clobbered.
-  local __rs_orig_env
-  __rs_orig_env=$(jq -nc '$ENV')
-
-  local __rs_label="worker" __rs_parent="${REX_BLOCK:-}" __rs_cwd="$PWD" __rs_mode="tab" __rs_split_dir="right"
-  local __rs_focus=false __rs_keep_open=false __rs_interactive=true __rs_json_out=0 __rs_sid=""
-  local __rs_env_keys=()
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      --name)
-        require_opt_val "$1" "$#" "${2:-}"
-        __rs_label=$2; shift 2 ;;
-      --parent)
-        require_opt_val "$1" "$#" "${2:-}"
-        __rs_parent=$2; shift 2 ;;
-      --cwd|-c)
-        require_opt_val "$1" "$#" "${2:-}"
-        __rs_cwd=$2; shift 2 ;;
-      --session|-s)
-        require_opt_val "$1" "$#" "${2:-}"
-        __rs_sid=$2; shift 2 ;;
-      --bg) __rs_mode="bg"; shift ;;
-      --split)
-        __rs_mode="split"
-        if [[ $# -ge 2 && $2 =~ ^(right|left|above|below)$ ]]; then
-          __rs_split_dir=$2; shift 2
-        else
-          shift
-        fi ;;
-      --focus) __rs_focus=true; shift ;;
-      --keep-open) __rs_keep_open=true; shift ;;
-      --no-interactive) __rs_interactive=false; shift ;;
-      --env)
-        [[ $# -ge 2 && $2 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || {
-          echo 'rex-squad spawn: --env requires a valid variable name' >&2; exit 2;
-        }
-        if [[ $2 == REX_SQUAD_PARENT || $2 == REX_SQUAD_ROLE ]]; then
-          echo "rex-squad spawn: cannot override reserved variable $2 via --env" >&2; exit 2
-        fi
-        __rs_env_keys+=("$2"); shift 2 ;;
-      --json) __rs_json_out=1; shift ;;
-      --) shift; break ;;
-      -h|--help)
-        echo 'Usage: rex-squad spawn [--name LABEL] [--parent BLOCK] [--cwd DIR] [--session SID] [--bg | --split [right|left|above|below]] [--focus] [--keep-open] [--no-interactive] [--env KEY]... [--json] -- CMD [ARG]...'
-        exit 0 ;;
-      *) echo "rex-squad spawn: unknown option $1 (put the command after --)" >&2; exit 2 ;;
-    esac
-  done
-  [[ $# -gt 0 ]] || { echo 'rex-squad spawn: no command after --' >&2; exit 2; }
-  require_module "spawn.lua"
-  ensure_writable_state_dir
-
-  local __rs_anchor_window=""
-  if [[ -n $__rs_parent ]]; then
-    local __rs_inspected
-    __rs_inspected=$(validate_block "$__rs_parent")
-    __rs_anchor_window=$(jq -r '.block.window_id // ""' <<< "$__rs_inspected")
-  elif [[ $__rs_mode == split ]]; then
-    echo 'rex-squad spawn: --split requires --parent or REX_BLOCK' >&2
-    exit 2
-  fi
-
-  local __rs_cmd_json __rs_keys_json __rs_payload
-  __rs_cmd_json=$(jq -cn '$ARGS.positional' --args -- "$@")
-  __rs_keys_json=$(jq -cn '$ARGS.positional' --args -- ${__rs_env_keys[@]+"${__rs_env_keys[@]}"})
-
-  __rs_payload=$(printf '%s' "$__rs_orig_env" | jq \
-    --arg sid "$__rs_sid" \
-    --arg label "$__rs_label" \
-    --arg mode "$__rs_mode" \
-    --arg split "$__rs_split_dir" \
-    --arg parent "$__rs_parent" \
-    --arg window_id "$__rs_anchor_window" \
-    --arg cwd "$__rs_cwd" \
-    --argjson focus "$__rs_focus" \
-    --argjson keep_open "$__rs_keep_open" \
-    --argjson interactive "$__rs_interactive" \
-    --argjson command "$__rs_cmd_json" \
-    --argjson env_keys "$__rs_keys_json" \
-    '. as $orig |
-     ($env_keys | reduce .[] as $k ({}; if ($orig | has($k)) then . + {($k): $orig[$k]} else . end)) as $user_env |
-     ($user_env + (if $parent != "" then {REX_SQUAD_PARENT:$parent} else {} end) + {REX_SQUAD_ROLE:$label}) as $env |
-     {label:$label,mode:$mode,split:$split,cwd:$cwd,focus:$focus,keep_open:$keep_open,interactive:$interactive,command:$command,env:$env}
-      + (if $sid != "" then {session_id:$sid} else {} end)
-      + (if $parent != "" then {parent:$parent,anchor:$parent} else {} end)
-      + (if $window_id != "" then {window_id:$window_id} else {} end)')
-
-  local __rs_rex_flags=()
-  if [[ -n $__rs_sid ]]; then
-    __rs_rex_flags+=(-s "$__rs_sid")
-  elif [[ -n $__rs_parent ]]; then
-    __rs_rex_flags+=(-s "$__rs_parent")
-  fi
-
-  local __rs_result
-  __rs_result=$(printf '%s' "$__rs_payload" | rex do ${__rs_rex_flags[@]+"${__rs_rex_flags[@]}"} "$REX_SQUAD_LIB/spawn.lua" --args - --json)
-  record_spawned "${__rs_parent:-manual}" "$__rs_result"
-
-  if [[ $__rs_json_out == 1 ]]; then
-    printf '%s\n' "$__rs_result"
-  else
-    printf 'block_id:  %s\n' "$(jq -r '.block_id' <<< "$__rs_result")"
-    printf 'window_id: %s\n' "$(jq -r '.window_id // "-"' <<< "$__rs_result")"
-    printf 'placement: %s\n' "$(jq -r '.placement' <<< "$__rs_result")"
-    printf 'label:     %s\n' "$(jq -r '.label' <<< "$__rs_result")"
-  fi
-}
-
-cmd_send() {
-  local raw=0 allow_self=0 sender="${REX_BLOCK:-}"
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      --raw) raw=1; shift ;;
-      --allow-self) allow_self=1; shift ;;
-      --from)
-        require_opt_val "$1" "$#" "${2:-}"
-        sender=$2; shift 2 ;;
-      -h|--help)
-        echo 'Usage: rex-squad send [--raw] [--from BLOCK] [--allow-self] BLOCK [MESSAGE]'
-        echo 'Reads MESSAGE from stdin when omitted.'
-        exit 0 ;;
-      --) shift; break ;;
-      -*) echo "rex-squad send: unknown option $1" >&2; exit 2 ;;
-      *) break ;;
-    esac
-  done
-  [[ $# -ge 1 ]] || { echo 'rex-squad send: target BLOCK is required' >&2; exit 2; }
-  local target=$1; shift
-  require_deps
-
-  if [[ $allow_self == 0 && -n ${REX_BLOCK:-} && $target == "$REX_BLOCK" ]]; then
-    echo 'rex-squad send: refusing to send to self (pass --allow-self to override)' >&2
-    exit 2
-  fi
-
-  local body=""
-  if [[ $# -gt 0 ]]; then
-    body=$*
-  else
-    # Preserve trailing newlines from stdin by appending and stripping a sentinel.
-    body=$(cat; printf 'X')
-    body=${body%X}
-  fi
-  [[ -n $body ]] || { echo 'rex-squad send: empty message' >&2; exit 2; }
-
-  validate_block "$target" >/dev/null
-
-  local message=$body
-  if [[ $raw == 0 && -n $sender ]]; then
-    message="[rex-squad from=${sender}]"$'\n'"${body}"
-  fi
-
-  printf '%s' "$message" | rex send --submit -b "$target"
-}
-
-cmd_read() {
-  local lines=120
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      --lines|-n)
-        [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]] || { echo 'rex-squad read: --lines requires a non-negative integer' >&2; exit 2; }
-        lines=$2; shift 2 ;;
-      -h|--help) echo 'Usage: rex-squad read [--lines N] BLOCK'; exit 0 ;;
-      --) shift; break ;;
-      -*) echo "rex-squad read: unknown option $1" >&2; exit 2 ;;
-      *) break ;;
-    esac
-  done
-  [[ $# -eq 1 ]] || { echo 'rex-squad read: exactly one BLOCK is required' >&2; exit 2; }
-  require_deps
-  local target=$1
-  validate_block "$target" >/dev/null
-  if [[ $lines == 0 ]]; then
-    rex capture -b "$target" --trim </dev/null
-  else
-    rex capture -b "$target" --trim </dev/null | tail -n "$lines"
-  fi
-}
-
-cmd_surface() {
-  local dir="right" anchor="${REX_BLOCK:-}" sid=""
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      --split)
-        [[ $# -ge 2 && $2 =~ ^(right|left|above|below)$ ]] || {
-          echo 'rex-squad surface: --split must be right, left, above, or below' >&2; exit 2;
-        }
-        dir=$2; shift 2 ;;
-      --anchor)
-        require_opt_val "$1" "$#" "${2:-}"
-        anchor=$2; shift 2 ;;
-      --session|-s)
-        require_opt_val "$1" "$#" "${2:-}"
-        sid=$2; shift 2 ;;
-      -h|--help) echo 'Usage: rex-squad surface [--split right|left|above|below] [--anchor BLOCK] [--session SID] BLOCK'; exit 0 ;;
-      --) shift; break ;;
-      -*) echo "rex-squad surface: unknown option $1" >&2; exit 2 ;;
-      *) break ;;
-    esac
-  done
-  [[ $# -eq 1 ]] || { echo 'rex-squad surface: exactly one BLOCK is required' >&2; exit 2; }
-  [[ -n $anchor ]] || { echo 'rex-squad surface: --anchor or REX_BLOCK is required' >&2; exit 2; }
-  require_deps
-  require_module "surface.lua"
-
-  local target=$1
-  validate_block "$target" >/dev/null
-  validate_block "$anchor" >/dev/null
-
-  local rex_flags=()
-  if [[ -n $sid ]]; then
-    rex_flags+=(-s "$sid")
-  else
-    rex_flags+=(-s "$anchor")
-  fi
-  local payload
-  payload=$(jq -n \
-    --arg sid "$sid" \
-    --arg block_id "$target" \
-    --arg anchor_id "$anchor" \
-    --arg direction "$dir" \
-    '{block_id:$block_id,anchor_id:$anchor_id,direction:$direction} + (if $sid != "" then {session_id:$sid} else {} end)')
-  printf '%s' "$payload" | rex do ${rex_flags[@]+"${rex_flags[@]}"} "$REX_SQUAD_LIB/surface.lua" --args - --json
-}
-
 cmd_watch() {
-  local notify="" on_done=false mode="any" duration="30m" bg=0 sid=""
+  local notify="" on_done=false mode="any" duration="30m" bg=0 sid="" server=""
   while [[ $# -gt 0 ]]; do
     case $1 in
       --notify)
@@ -493,8 +192,11 @@ cmd_watch() {
       --session|-s)
         require_opt_val "$1" "$#" "${2:-}"
         sid=$2; shift 2 ;;
+      --server|-S)
+        require_opt_val "$1" "$#" "${2:-}"
+        server=$2; shift 2 ;;
       -h|--help)
-        echo 'Usage: rex-squad watch [--notify BLOCK] [--on-done] [--all | --follow] [--for DUR] [--bg] [--session SID] BLOCK...'
+        echo 'Usage: rex-squad watch [--notify BLOCK] [--on-done] [--all | --follow] [--for DUR] [--bg] [-s|--session SID] [-S|--server SERVER] BLOCK...'
         exit 0 ;;
       --) shift; break ;;
       -*) echo "rex-squad watch: unknown option $1" >&2; exit 2 ;;
@@ -513,7 +215,7 @@ cmd_watch() {
     [[ -n $notify ]] || { echo 'rex-squad watch: --bg requires --notify BLOCK or REX_BLOCK' >&2; exit 2; }
   fi
   if [[ -n $notify ]]; then
-    validate_block "$notify" >/dev/null
+    validate_block "$notify" "$server" >/dev/null
     local wid
     for wid in "$@"; do
       if [[ $wid == "$notify" ]]; then
@@ -523,7 +225,8 @@ cmd_watch() {
     done
   fi
 
-  local workers_json rex_flags=()
+  local workers_json rex_global=() rex_flags=()
+  [[ -n $server ]] && rex_global+=(-S "$server")
   workers_json=$(jq -cn '$ARGS.positional' --args -- "$@")
   if [[ -n $sid ]]; then
     rex_flags+=(-s "$sid")
@@ -549,10 +252,10 @@ cmd_watch() {
       '{workers:$workers,mode:$mode,on_done:$on_done,ready_file:$ready_file} + (if $notify != "" then {notify:$notify} else {} end)')
     (umask 077 && printf '%s' "$payload" > "$args_file")
     if [[ $REX_SQUAD_PLATFORM == Darwin ]]; then
-      nohup rex do ${rex_flags[@]+"${rex_flags[@]}"} --for "$duration" "$REX_SQUAD_LIB/watch.lua" --args "@$args_file" \
+      nohup rex ${rex_global[@]+"${rex_global[@]}"} do ${rex_flags[@]+"${rex_flags[@]}"} --for "$duration" "$REX_SQUAD_LIB/watch.lua" --args "@$args_file" \
         > "$log_file" 2>&1 < /dev/null &
     else
-      setsid nohup rex do ${rex_flags[@]+"${rex_flags[@]}"} --for "$duration" "$REX_SQUAD_LIB/watch.lua" --args "@$args_file" \
+      setsid nohup rex ${rex_global[@]+"${rex_global[@]}"} do ${rex_flags[@]+"${rex_flags[@]}"} --for "$duration" "$REX_SQUAD_LIB/watch.lua" --args "@$args_file" \
         > "$log_file" 2>&1 < /dev/null &
     fi
     local pid=$!
@@ -601,100 +304,13 @@ cmd_watch() {
       --argjson on_done "$on_done" \
       --argjson workers "$workers_json" \
       '{workers:$workers,mode:$mode,on_done:$on_done} + (if $notify != "" then {notify:$notify} else {} end)')
-    printf '%s' "$payload" | rex do ${rex_flags[@]+"${rex_flags[@]}"} --for "$duration" "$REX_SQUAD_LIB/watch.lua" --args -
+    printf '%s' "$payload" | rex ${rex_global[@]+"${rex_global[@]}"} do ${rex_flags[@]+"${rex_flags[@]}"} --for "$duration" "$REX_SQUAD_LIB/watch.lua" --args -
   fi
-}
-
-cmd_cleanup() {
-  local all_spawned=0 parent="${REX_BLOCK:-}"
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      --all-spawned) all_spawned=1; shift ;;
-      --parent)
-        require_opt_val "$1" "$#" "${2:-}"
-        parent=$2; shift 2 ;;
-      -h|--help) echo 'Usage: rex-squad cleanup [--all-spawned] [--parent BLOCK] [BLOCK...]'; exit 0 ;;
-      --) shift; break ;;
-      -*) echo "rex-squad cleanup: unknown option $1" >&2; exit 2 ;;
-      *) break ;;
-    esac
-  done
-  require_deps
-
-  local targets=()
-  local file="$REX_SQUAD_STATE/spawned.jsonl"
-  if [[ $all_spawned == 1 ]]; then
-    [[ -n $parent ]] || { echo 'rex-squad cleanup: --all-spawned requires --parent or REX_BLOCK' >&2; exit 2; }
-    if [[ -f $file ]]; then
-      acquire_state_lock
-      local listed_ids
-      if ! listed_ids=$(jq -r --arg p "$parent" 'select(.parent == $p) | .block_id' "$file"); then
-        release_state_lock
-        echo "rex-squad cleanup: corrupted state file: $file" >&2
-        return 1
-      fi
-      release_state_lock
-      local line
-      while IFS= read -r line; do
-        [[ -n $line ]] && targets+=("$line")
-      done < <(printf '%s\n' "$listed_ids" | awk '!seen[$0]++')
-    fi
-  fi
-  local arg
-  for arg in "$@"; do
-    targets+=("$arg")
-  done
-
-  if [[ ${#targets[@]} -eq 0 ]]; then
-    echo 'rex-squad cleanup: nothing to clean up'
-    return 0
-  fi
-
-  local closed=() id close_out rc had_error=0
-  for id in "${targets[@]}"; do
-    set +e
-    close_out=$(rex block close "$id" </dev/null 2>&1)
-    rc=$?
-    set -e
-    if [[ $rc -eq 0 ]]; then
-      echo "closed: $id"
-      closed+=("$id")
-    elif printf '%s' "$close_out" | grep -qi 'not found\|not_found'; then
-      echo "already-closed: $id"
-      closed+=("$id")
-    else
-      echo "failed: $id ($close_out)" >&2
-      had_error=1
-    fi
-  done
-
-  if [[ -f $file && ${#closed[@]} -gt 0 ]]; then
-    acquire_state_lock
-    local closed_json tmp_file="$file.tmp.$$.$RANDOM"
-    closed_json=$(jq -cn '$ARGS.positional' --args -- "${closed[@]}")
-    if (umask 077 && jq -c --argjson ids "$closed_json" 'select((.block_id as $b | $ids | index($b)) == null)' "$file" > "$tmp_file"); then
-      mv -- "$tmp_file" "$file"
-    else
-      rm -f "$tmp_file"
-      release_state_lock
-      echo "rex-squad cleanup: failed to update state file (original preserved): $file" >&2
-      return 1
-    fi
-    release_state_lock
-  fi
-
-  return "$had_error"
 }
 
 case ${1:-} in
-  whoami) shift; cmd_whoami "$@" ;;
   ls|list) shift; cmd_ls "$@" ;;
-  spawn) shift; cmd_spawn "$@" ;;
-  send) shift; cmd_send "$@" ;;
-  read) shift; cmd_read "$@" ;;
-  surface) shift; cmd_surface "$@" ;;
   watch) shift; cmd_watch "$@" ;;
-  cleanup) shift; cmd_cleanup "$@" ;;
   -h|--help) usage 0 ;;
   *) usage ;;
 esac

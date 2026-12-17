@@ -160,7 +160,7 @@ local function send_notify(ev_obj)
   if ev_obj.reason and SAFE_REASONS[ev_obj.reason] then
     summary = summary .. " reason=" .. ev_obj.reason
   end
-  summary = summary .. ". Inspect with: rex-squad read " .. ev_obj.block_id
+  summary = summary .. ". Inspect with: rex capture -b " .. ev_obj.block_id .. " --trim"
 
   local res, err = rex.block.call(TERMINAL, "input", {
     session_id = notify_session,

@@ -41,9 +41,10 @@ done
 mkdir -p "$bin_dir" "$lib_dir"
 abs_lib_dir=$(cd -- "$lib_dir" && pwd -P)
 
-for mod in ls.lua spawn.lua surface.lua watch.lua; do
+for mod in ls.lua watch.lua; do
   install -m 0644 "$root/lib/$mod" "$abs_lib_dir/$mod"
 done
+rm -f "$abs_lib_dir/spawn.lua" "$abs_lib_dir/surface.lua"
 
 # Bake the resolved lib directory into the installed launcher so independent
 # --bin-dir and --lib-dir paths (and symlinks to the binary) always find modules.

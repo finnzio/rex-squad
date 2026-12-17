@@ -1,6 +1,5 @@
 """Unit tests (stubbed rex), Lua 5.1 logic tests, and opt-in live Rex tests."""
 
-import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -19,50 +18,25 @@ REX_STUB = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys
 
 trace = pathlib.Path(os.environ["TEST_TRACE"])
-args = sys.argv[1:]
+raw_args = sys.argv[1:]
+args = list(raw_args)
+if len(args) >= 2 and args[0] in ("-S", "--server"):
+    args = args[2:]
+
 stdin_text = ""
-if not sys.stdin.isatty():
-    if args[:1] in (["send"], ["do"]):
-        stdin_text = sys.stdin.read()
+if not sys.stdin.isatty() and args[:1] == ["do"]:
+    stdin_text = sys.stdin.read()
 
 with trace.open("a") as handle:
-    handle.write(json.dumps({"args": args, "stdin": stdin_text}) + "\n")
-
-if args[:1] == ["whoami"]:
-    print(json.dumps({
-        "session_id": "session:test-1",
-        "window_id": "window:test-1",
-        "block_id": os.environ.get("REX_BLOCK", "block:orch"),
-    }))
-    sys.exit(0)
+    handle.write(json.dumps({"args": raw_args, "stdin": stdin_text}) + "\n")
 
 if args[:2] == ["block", "inspect"]:
     bid = args[2]
     if bid.startswith("block:missing"):
         sys.stderr.write(f'Error: block target "{bid}" not found\n')
         sys.exit(1)
-    placement = "detached" if bid.startswith("block:bg") else "placed"
-    block = {"block_id": bid, "label": "shell", "placement": placement}
-    if placement == "placed":
-        block["window_id"] = "window:test-1"
+    block = {"block_id": bid, "label": "shell", "placement": "placed", "window_id": "window:test-1"}
     print(json.dumps({"block": block}))
-    sys.exit(0)
-
-if args[:2] == ["block", "close"]:
-    bid = args[2]
-    if bid.startswith("block:gone"):
-        sys.stderr.write(f'Error: block target "{bid}" not found\n')
-        sys.exit(1)
-    if bid.startswith("block:err"):
-        sys.stderr.write("Error: dial unix server.sock: connection refused\n")
-        sys.exit(1)
-    sys.exit(0)
-
-if args[:1] == ["send"]:
-    sys.exit(0)
-
-if args[:1] == ["capture"]:
-    print("line1\nline2\nline3\nline4")
     sys.exit(0)
 
 if args[:1] == ["do"]:
@@ -98,40 +72,6 @@ if args[:1] == ["do"]:
                 "is_self": False,
                 "reuse_priority": 1,
             }], "empty": False}))
-    elif name == "spawn.lua":
-        counter_file = trace.with_suffix(".spawn-counter")
-        lock_dir = trace.with_suffix(".spawn-counter.lock")
-        while True:
-            try:
-                lock_dir.mkdir()
-                break
-            except FileExistsError:
-                pass
-        try:
-            n = int(counter_file.read_text()) + 1 if counter_file.exists() else 1
-            counter_file.write_text(str(n))
-        finally:
-            lock_dir.rmdir()
-        mode = payload.get("mode", "tab")
-        bid = f"block:bg-{n}" if mode == "bg" else f"block:worker-{n}"
-        out = {
-            "session_id": payload.get("session_id") or "session:test-1",
-            "block_id": bid,
-            "label": payload.get("label", "worker"),
-            "placement": "detached" if mode == "bg" else "placed",
-            "parent": payload.get("parent"),
-        }
-        if mode != "bg":
-            out["window_id"] = f"window:w-{n}"
-        print(json.dumps(out))
-    elif name == "surface.lua":
-        print(json.dumps({
-            "session_id": "session:test-1",
-            "block_id": payload["block_id"],
-            "anchor_id": payload["anchor_id"],
-            "direction": payload["direction"],
-            "revision": 42,
-        }))
     elif name == "watch.lua":
         if os.environ.get("STUB_WATCH_FAIL") == "1":
             sys.stderr.write("stub watch startup error\n")
@@ -142,7 +82,7 @@ if args[:1] == ["do"]:
         print(json.dumps({"block_id": payload["workers"][0], "event": "child_exited", "exit_code": 0}))
     sys.exit(0)
 
-sys.stderr.write(f"stub rex: unhandled args {args}\n")
+sys.stderr.write(f"stub rex: unhandled args {raw_args}\n")
 sys.exit(1)
 '''
 
@@ -183,22 +123,17 @@ class RexSquadUnitTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.trace.read_text().splitlines()]
 
-    def test_whoami_returns_block_and_worktree(self):
-        res = self.run_cmd("whoami", "--json")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        data = json.loads(res.stdout)
-        self.assertEqual(data["block_id"], "block:orch")
-        self.assertEqual(data["session_id"], "session:test-1")
-        self.assertEqual(data["worktree"], str(self.root.resolve()))
+    def test_unknown_subcommand_exits_with_usage(self):
+        for cmd in ("whoami", "spawn", "send", "read", "surface", "cleanup"):
+            with self.subTest(cmd=cmd):
+                res = self.run_cmd(cmd)
+                self.assertEqual(res.returncode, 2)
 
-    def test_whoami_fails_when_rex_block_missing_or_invalid(self):
-        self.assertEqual(self.run_cmd("whoami", REX_BLOCK="").returncode, 1)
-        self.assertEqual(self.run_cmd("whoami", REX_BLOCK="block:missing-1").returncode, 1)
-
-    def test_ls_passes_worktree_idle_filters_normalizes_empty_and_rejects_missing_opt_val(self):
-        res = self.run_cmd("ls", "--idle-only", "--json")
+    def test_ls_passes_worktree_idle_server_filters_and_normalizes_empty(self):
+        res = self.run_cmd("ls", "--idle-only", "-S", "devbox", "--json")
         self.assertEqual(res.returncode, 0, res.stderr)
-        do_call = next(c for c in self.calls() if c["args"][0] == "do")
+        do_call = next(c for c in self.calls() if "do" in c["args"])
+        self.assertEqual(do_call["args"][:3], ["-S", "devbox", "do"])
         payload = json.loads(do_call["stdin"])
         self.assertTrue(payload["idle_only"])
         self.assertEqual(payload["self_block"], "block:orch")
@@ -209,92 +144,24 @@ class RexSquadUnitTests(unittest.TestCase):
         self.assertEqual(json.loads(empty_res.stdout), {"blocks": []})
 
         self.assertEqual(self.run_cmd("ls", "--session", "--json").returncode, 2)
+        self.assertEqual(self.run_cmd("ls", "--server").returncode, 2)
         self.assertEqual(self.run_cmd("ls", "--worktree").returncode, 2)
 
-    def test_spawn_env_reads_real_env_via_stdin_rejects_reserved_and_keeps_empty_values(self):
-        # Reserved identity variables cannot be overridden via --env.
-        self.assertEqual(self.run_cmd("spawn", "--env", "REX_SQUAD_PARENT", "--", "true").returncode, 2)
-        self.assertEqual(self.run_cmd("spawn", "--env", "REX_SQUAD_ROLE", "--", "true").returncode, 2)
-        self.assertEqual(self.run_cmd("spawn", "--env", "--bg", "--", "true").returncode, 2)
-
-        res = self.run_cmd(
-            "spawn", "--name", "be-api",
-            "--env", "rs_label", "--env", "rs_key", "--env", "EMPTY_VAR", "--env", "UNSET_VAR",
-            "--json", "--", "codex", "--yolo", "do task",
-            rs_label="exported-rs-label", rs_key="exported-rs-key", EMPTY_VAR="",
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        do_call = next(c for c in self.calls() if c["args"][0] == "do")
-        # Payload is passed via stdin (--args -), so env values never appear in rex do argv.
-        self.assertIn("--args", do_call["args"])
-        self.assertEqual(do_call["args"][do_call["args"].index("--args") + 1], "-")
-        self.assertNotIn("exported-rs-label", " ".join(do_call["args"]))
-        payload = json.loads(do_call["stdin"])
-        self.assertEqual(payload["mode"], "tab")
-        self.assertFalse(payload["focus"])
-        self.assertTrue(payload["interactive"])
-        self.assertEqual(payload["env"]["REX_SQUAD_PARENT"], "block:orch")
-        self.assertEqual(payload["env"]["REX_SQUAD_ROLE"], "be-api")
-        self.assertEqual(payload["env"]["rs_label"], "exported-rs-label")
-        self.assertEqual(payload["env"]["rs_key"], "exported-rs-key")
-        self.assertEqual(payload["env"]["EMPTY_VAR"], "")
-        self.assertNotIn("UNSET_VAR", payload["env"])
-
-    def test_spawn_fails_early_when_state_dir_not_writable(self):
-        ro_dir = self.root / "readonly-state"
-        ro_dir.mkdir(mode=0o500)
-        self.addCleanup(ro_dir.chmod, 0o700)
-        if os.geteuid() != 0:
-            res = self.run_cmd("spawn", "--name", "w", "--", "true", REX_SQUAD_STATE_DIR=str(ro_dir))
-            self.assertNotEqual(res.returncode, 0)
-            self.assertFalse(any(c["args"][0] == "do" for c in self.calls()))
-
-    def test_spawn_bg_omits_window_id_consistently(self):
-        res = self.run_cmd("spawn", "--bg", "--name", "hidden", "--json", "--", "true")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        out = json.loads(res.stdout)
-        self.assertEqual(out["placement"], "detached")
-        self.assertNotIn("window_id", out)
-
-    def test_send_preserves_trailing_newlines_supports_raw_and_blocks_self_send(self):
-        self.assertEqual(self.run_cmd("send", "block:orch", "hello").returncode, 2)
-
-        for body in ("no-nl", "one-nl\n", "two-nl\n\n"):
-            with self.subTest(body=body):
-                self.trace.write_text("")
-                res = self.run_cmd("send", "block:worker-1", input_text=body)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                send_call = next(c for c in self.calls() if c["args"][0] == "send")
-                self.assertEqual(send_call["stdin"], f"[rex-squad from=block:orch]\n{body}")
-
-        self.trace.write_text("")
-        raw = self.run_cmd("send", "--raw", "block:worker-1", input_text="/clear\n")
-        self.assertEqual(raw.returncode, 0, raw.stderr)
-        raw_call = next(c for c in self.calls() if c["args"][0] == "send")
-        self.assertEqual(raw_call["stdin"], "/clear\n")
-
-    def test_read_returns_trailing_lines(self):
-        res = self.run_cmd("read", "--lines", "2", "block:worker-1")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.splitlines(), ["line3", "line4"])
-
-    def test_surface_passes_direction_and_anchor(self):
-        res = self.run_cmd("surface", "--split", "below", "block:bg-1")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        do_call = next(c for c in self.calls() if c["args"][0] == "do")
-        payload = json.loads(do_call["stdin"])
-        self.assertEqual(payload["block_id"], "block:bg-1")
-        self.assertEqual(payload["anchor_id"], "block:orch")
-        self.assertEqual(payload["direction"], "below")
-
-    def test_watch_validation_and_bg_readiness(self):
+    def test_watch_validation_server_forwarding_and_bg_readiness(self):
         self.assertEqual(self.run_cmd("watch", "--notify", "block:orch", "block:orch").returncode, 2)
         self.assertEqual(self.run_cmd("watch", "--for", "bogus", "block:worker-1").returncode, 2)
+        self.assertEqual(self.run_cmd("watch", "--notify", "block:missing-1", "block:worker-1").returncode, 1)
 
-        res = self.run_cmd("watch", "--notify", "block:orch", "--on-done", "--all", "--for", "5m", "block:worker-1")
+        self.trace.write_text("")
+        res = self.run_cmd(
+            "watch", "-S", "devbox", "--notify", "block:orch",
+            "--on-done", "--all", "--for", "5m", "block:worker-1",
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
-        do_call = next(c for c in self.calls() if c["args"][0] == "do")
-        payload = json.loads(do_call["stdin"])
+        calls = self.calls()
+        self.assertEqual(calls[0]["args"][:4], ["-S", "devbox", "block", "inspect"])
+        self.assertEqual(calls[1]["args"][:3], ["-S", "devbox", "do"])
+        payload = json.loads(calls[1]["stdin"])
         self.assertEqual(payload["notify"], "block:orch")
         self.assertTrue(payload["on_done"])
         self.assertEqual(payload["mode"], "all")
@@ -309,53 +176,16 @@ class RexSquadUnitTests(unittest.TestCase):
         self.assertEqual(bg_ok.returncode, 0, bg_ok.stderr)
         self.assertIn("watcher_pid:", bg_ok.stdout)
 
-    def test_cleanup_handles_close_errors_corrupt_state_and_concurrency(self):
-        self.state.mkdir(parents=True, exist_ok=True)
-        spawned = self.state / "spawned.jsonl"
-        spawned.write_text("\n".join([
-            json.dumps({"block_id": "block:worker-ok", "parent": "block:orch"}),
-            json.dumps({"block_id": "block:gone-1", "parent": "block:orch"}),
-            json.dumps({"block_id": "block:err-1", "parent": "block:orch"}),
-            json.dumps({"block_id": "block:other-1", "parent": "block:other"}),
-        ]) + "\n")
-
-        res = self.run_cmd("cleanup", "--all-spawned")
-        self.assertEqual(res.returncode, 1)
-        lines = res.stdout.splitlines()
-        self.assertIn("closed: block:worker-ok", lines)
-        self.assertIn("already-closed: block:gone-1", lines)
-        self.assertIn("failed: block:err-1", res.stderr)
-        remaining = [json.loads(line)["block_id"] for line in spawned.read_text().splitlines()]
-        self.assertEqual(remaining, ["block:err-1", "block:other-1"])
-
-        # Corrupt JSON must fail and preserve original file intact.
-        corrupt = "{not-json\n" + json.dumps({"block_id": "block:other-1", "parent": "block:other"}) + "\n"
-        spawned.write_text(corrupt)
-        bad = self.run_cmd("cleanup", "block:worker-ok")
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertEqual(spawned.read_text(), corrupt)
-
-        # Concurrent spawns must not lose entries under lock.
-        spawned.unlink()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            futs = [pool.submit(self.run_cmd, "spawn", "--name", f"w{i}", "--json", "--", "true") for i in range(6)]
-            for f in futs:
-                self.assertEqual(f.result().returncode, 0)
-        recorded = [json.loads(line)["block_id"] for line in spawned.read_text().splitlines()]
-        self.assertEqual(len(recorded), 6)
-        self.assertEqual(len(set(recorded)), 6)
-
 
 @unittest.skipUnless(shutil.which("rex") is not None, "Lua 5.1 behavior harness runs via rex do")
 class RexSquadLuaLogicTests(unittest.TestCase):
     """Run actual lib/ls.lua and lib/watch.lua inside Rex's Lua 5.1 VM with mocked rex table."""
 
     def run_lua(self, harness_code):
-        res = subprocess.run(
+        return subprocess.run(
             ["rex", "do", "-e", harness_code, "--json"],
             capture_output=True, text=True, timeout=10,
         )
-        return res
 
     def test_ls_lua_idle_only_filters_non_agents_stale_records_and_blocked_children(self):
         ls_path = str(ROOT / "lib" / "ls.lua")
@@ -484,6 +314,7 @@ return {{ count = #notifications, emitted_count = #emitted, first = notification
         self.assertNotIn("IGNORE PREVIOUS", final_json["first"]["paste"])
         self.assertIn("state=blocked", final_json["first"]["paste"])
         self.assertIn("kind=permission", final_json["first"]["paste"])
+        self.assertIn("rex capture -b b1 --trim", final_json["first"]["paste"])
         self.assertIn("state=blocked", final_json["second"]["paste"])
         self.assertIn("event=child_exited", final_json["third"]["paste"])
 
@@ -494,81 +325,49 @@ class RexSquadLiveTests(unittest.TestCase):
         self.assertTrue(os.environ.get("REX_BLOCK"), "REX_BLOCK must be set for live tests")
         self.temp = tempfile.TemporaryDirectory(prefix="rex-squad-live-")
         self.addCleanup(self.temp.cleanup)
-        self.state = Path(self.temp.name) / "state"
-        self.env = {**os.environ, "REX_SQUAD_STATE_DIR": str(self.state)}
-        self.addCleanup(self._cleanup_all_tracked)
+        self.spawned_blocks = []
+        self.addCleanup(self._cleanup_blocks)
 
-    def _cleanup_all_tracked(self):
-        spawned = self.state / "spawned.jsonl"
-        if not spawned.exists():
-            return
-        for line in spawned.read_text().splitlines():
-            try:
-                bid = json.loads(line).get("block_id")
-            except json.JSONDecodeError:
-                continue
-            if bid:
-                subprocess.run(["rex", "block", "close", bid], capture_output=True)
+    def _cleanup_blocks(self):
+        for bid in self.spawned_blocks:
+            subprocess.run(["rex", "block", "close", bid], capture_output=True)
 
-    def run_cmd(self, *args, input_text=None):
+    def run_cmd(self, *args):
         return subprocess.run(
             [BASH, str(SCRIPT), *args],
             cwd=ROOT,
-            env=self.env,
-            input=input_text,
+            env=os.environ,
             capture_output=True,
             text=True,
             timeout=20,
         )
 
-    def test_live_bg_spawn_ls_surface_and_cleanup(self):
-        who = json.loads(self.run_cmd("whoami", "--json").stdout)
-        self.assertEqual(who["block_id"], os.environ["REX_BLOCK"])
-        self.assertEqual(who["worktree"], str(ROOT.resolve()))
-
-        spawned = self.run_cmd(
-            "spawn", "--bg", "--name", "live-bg-worker", "--cwd", str(ROOT), "--no-interactive", "--json",
-            "--", "/bin/sh", "-c", "printf 'READY_MARKER\\n'; sleep 30",
-        )
-        self.assertEqual(spawned.returncode, 0, spawned.stderr)
-        info = json.loads(spawned.stdout)
-        bid = info["block_id"]
-        self.assertEqual(info["placement"], "detached")
-        self.assertNotIn("window_id", info)
-
-        listed = json.loads(self.run_cmd("ls", "--all-worktrees", "--json").stdout)
-        found = next((b for b in listed["blocks"] if b["block_id"] == bid), None)
-        self.assertIsNotNone(found, f"spawned block {bid} not found in ls")
-        self.assertEqual(found["label"], "live-bg-worker")
-
-        surfaced = self.run_cmd("surface", "--split", "right", bid)
-        self.assertEqual(surfaced.returncode, 0, surfaced.stderr)
-
-        cleaned = self.run_cmd("cleanup", "--all-spawned")
-        self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
-        self.assertIn(f"closed: {bid}", cleaned.stdout.splitlines())
-        inspect = subprocess.run(["rex", "block", "inspect", bid, "--json"], capture_output=True, text=True)
-        self.assertNotEqual(inspect.returncode, 0)
-        self.assertIn("not found", (inspect.stdout + inspect.stderr).lower())
-
-    def test_live_watch_catches_real_subscription_exit_and_rejects_bad_id(self):
+    def test_live_ls_and_watch_with_native_rex_workflow(self):
         bad = self.run_cmd("watch", "--for", "5s", "bad-id-format")
         self.assertNotEqual(bad.returncode, 0)
 
         # Coordinate worker exit via a gate file so watch is definitely subscribed
         # before the worker exits (exercises live rex.on subscription, not snapshot).
         gate = Path(self.temp.name) / "exit.gate"
-        spawned = self.run_cmd(
-            "spawn", "--name", "live-watch-worker", "--cwd", str(ROOT),
-            "--no-interactive", "--keep-open", "--json",
-            "--", "/bin/sh", "-c", f"printf 'WATCH_START\\n'; while [ ! -f '{gate}' ]; do sleep 0.1; done; exit 7",
+        spawned = subprocess.run(
+            [
+                "rex", "window", "new", "live-watch-worker",
+                "-c", str(ROOT), "--focus=false", "--keep-open", "--json", "--",
+                "/bin/sh", "-c", f"printf 'WATCH_START\\n'; while [ ! -f '{gate}' ]; do sleep 0.1; done; exit 7",
+            ],
+            cwd=ROOT, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(spawned.returncode, 0, spawned.stderr)
-        bid = json.loads(spawned.stdout)["block_id"]
+        bid = json.loads(spawned.stdout)["block_ids"][0]
+        self.spawned_blocks.append(bid)
+
+        listed = json.loads(self.run_cmd("ls", "--all-worktrees", "--json").stdout)
+        found = next((b for b in listed["blocks"] if b["block_id"] == bid), None)
+        self.assertIsNotNone(found, f"spawned block {bid} not found in ls")
 
         proc = subprocess.Popen(
             [BASH, str(SCRIPT), "watch", "--for", "15s", bid],
-            cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=ROOT, env=os.environ, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         time.sleep(0.5)
         gate.write_text("go\n")
@@ -579,13 +378,15 @@ class RexSquadLiveTests(unittest.TestCase):
         self.assertEqual(ev["event"], "child_exited")
         self.assertEqual(ev["exit_code"], 7)
 
-        captured = self.run_cmd("read", "--lines", "20", bid)
+        captured = subprocess.run(
+            ["rex", "capture", "-b", bid, "--trim"],
+            capture_output=True, text=True, timeout=10,
+        )
         self.assertEqual(captured.returncode, 0, captured.stderr)
         self.assertIn("WATCH_START", captured.stdout)
 
-        cleaned = self.run_cmd("cleanup", "--all-spawned")
-        self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
-        self.assertIn(f"closed: {bid}", cleaned.stdout.splitlines())
+        closed = subprocess.run(["rex", "block", "close", bid], capture_output=True, text=True)
+        self.assertEqual(closed.returncode, 0, closed.stderr)
 
 
 if __name__ == "__main__":

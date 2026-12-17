@@ -17,6 +17,11 @@ class InstallTests(unittest.TestCase):
             bin_dir = base / "bin space"
             lib_dir = base / "separate lua lib"
             skill_dir = base / "skills space"
+            # Pre-seed removed legacy modules to verify install.sh cleans them up.
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / "spawn.lua").write_text("legacy")
+            (lib_dir / "surface.lua").write_text("legacy")
+
             cmd = [
                 BASH, str(ROOT / "install.sh"),
                 "--bin-dir", str(bin_dir),
@@ -26,8 +31,10 @@ class InstallTests(unittest.TestCase):
             subprocess.run(cmd, check=True, capture_output=True)
             executable = bin_dir / "rex-squad"
             self.assertTrue(os.access(executable, os.X_OK))
-            for mod in ("ls.lua", "spawn.lua", "surface.lua", "watch.lua"):
+            for mod in ("ls.lua", "watch.lua"):
                 self.assertEqual((lib_dir / mod).read_bytes(), (ROOT / "lib" / mod).read_bytes())
+            self.assertFalse((lib_dir / "spawn.lua").exists())
+            self.assertFalse((lib_dir / "surface.lua").exists())
             self.assertTrue((skill_dir / "rex-squad/SKILL.md").is_file())
             self.assertTrue((skill_dir / "rex-squad/agents/openai.yaml").is_file())
 
